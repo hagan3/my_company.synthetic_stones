@@ -93,7 +93,7 @@ CURLER2_PRIM_PATH = "/World/curler2"
 CURLER2_BASE_TRAIL_METERS = 0.15   # pivot relative to stone in USD +X (negative = pivot ahead of stone)
 CURLER2_LATERAL_OFFSET_METERS = -0.1  # USD +Y offset to compensate for off-center geometry
 CURLER2_PER_SHOT_JITTER_METERS = 0.075  # ±0.075m per shot (0.15m total spread)
-CURLER2_POST_HOG_GROWTH_PER_METER = 0.35  # additional separation per meter pcommit and ast the hog line
+CURLER2_POST_HOG_GROWTH_PER_METER = 0.35  # additional separation per meter past the hog line
 # NOTE: the curler2 prim's rotation and resting Z height are authored correctly
 # in the base arena USD (figure at x,y (0,0), correct orientation).  The
 # extension only slides the figure in X/Y to trail the stone and applies a
