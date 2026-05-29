@@ -19,8 +19,11 @@ import glob
 import os
 import random
 import omni.replicator.core as rep
-from pxr import UsdGeom, UsdLux, Gf, Usd, Sdf
+from pxr import UsdGeom, UsdLux, UsdRender, Gf, Usd, Sdf
 import math
+
+from .release_tracking import ReleaseTrackingGenerator, CAMERA_PRESETS
+from .duplicate_stones import duplicate_stones
 
 # Coordinate transformation base constants
 USD_ORIGIN_X = 1747.89742
@@ -34,9 +37,11 @@ MAX_PLACEMENT_ATTEMPTS = 50
 # Off-screen parking position for hidden stones (far from any camera view)
 # Stored as tuple; converted to Gf.Vec3d at runtime to avoid module-load issues
 HIDDEN_STONE_POS = (99999.0, 99999.0, -99999.0)
-# Render product resolution (must match render_product creation in _setup_graph)
-RENDER_WIDTH = 640
-RENDER_HEIGHT = 640
+# Available resolution presets: (label, width, height)
+RESOLUTION_OPTIONS = [
+    ("640x640", 640, 640),
+    ("1920x1080 (1080p)", 1920, 1080),
+]
 
 # Performance: set True to enable per-stone/per-frame print() logging
 DEBUG_LOGGING = False
@@ -59,28 +64,144 @@ class stoneUpdateExtension(omni.ext.IExt):
         """This is called every time the extension is activated."""
         carb.log_info("[my_company.stone_stream] Extension startup")
 
+        # Ensure a UsdRender.Settings prim exists on the stage.
+        # The RTX renderer's IRenderSettings queries this to resolve the
+        # stage-id; without it, it spams "getRenderSettings failed getting
+        # a stage-id" on every render tick.
+        self._ensure_render_settings()
+
+        # Suppress the IRenderSettings "failed getting a stage-id" spam.
+        # Try every available mechanism — Isaac Sim 5.1.0 may only respond to one.
+        try:
+            import omni.log
+            log = omni.log.get_log()
+            log.set_channel_enabled("omni.usd-abi.plugin", omni.log.ChannelFlag.ERROR, False)
+        except (AttributeError, Exception):
+            pass
+        try:
+            settings = carb.settings.get_settings()
+            settings.set_bool("/log/channels/omni.usd-abi.plugin/enabled", False)
+        except Exception:
+            pass
+
         self._ext_id = ext_id
         self._window = None
         self._build_ui()
 
+    def _ensure_render_settings(self):
+        """Create /Render/Settings if it doesn't already exist."""
+        stage = omni.usd.get_context().get_stage()
+        if not stage:
+            return
+        settings_path = "/Render/Settings"
+        prim = stage.GetPrimAtPath(settings_path)
+        if prim.IsValid():
+            return
+        render_settings = UsdRender.Settings.Define(stage, settings_path)
+        render_settings.GetResolutionAttr().Set(Gf.Vec2i(1920, 1080))
+        carb.log_info(f"Created UsdRender.Settings at {settings_path}")
+
     def _build_ui(self):
-        self._window = ui.Window("Synthetic Stones", width=300, height=200)
+        self._window = ui.Window(
+            "Synthetic Stones",
+            width=320,
+            height=320,
+            dockPreference=ui.DockPreference.RIGHT_TOP,
+        )
+        # Dock into the right sidebar alongside Property/Stage. deferred_dock_in
+        # waits until the target window exists so this works at startup.
+        self._window.deferred_dock_in(
+            "Property", ui.DockPolicy.CURRENT_WINDOW_IS_ACTIVE
+        )
+        # Default resolution: 1080p (index 1)
+        default_resolution_idx = 1
+        self._render_width = RESOLUTION_OPTIONS[default_resolution_idx][1]
+        self._render_height = RESOLUTION_OPTIONS[default_resolution_idx][2]
+        # Default mode: Release Tracking (index 1)
+        default_mode_idx = 1
         with self._window.frame:
             with ui.VStack(spacing=5):
                 ui.Label("Synthetic Stone Generator", alignment=ui.Alignment.CENTER)
+
+                # --- Mode selector ---
                 with ui.HStack(height=22):
-                    ui.Label("Number of Images:", width=120)
-                    self._image_count_model = ui.SimpleIntModel(100)
-                    ui.IntDrag(model=self._image_count_model, min=1, max=10000, step=1)
+                    ui.Label("Mode:", width=120)
+                    self._mode_combo = ui.ComboBox(
+                        default_mode_idx, "Stone Detection", "Release Tracking"
+                    )
+                    self._mode_combo.model.add_item_changed_fn(self._on_mode_changed)
+
+                # --- Resolution (shared) ---
+                with ui.HStack(height=22):
+                    ui.Label("Resolution:", width=120)
+                    self._resolution_combo = ui.ComboBox(
+                        default_resolution_idx, *[opt[0] for opt in RESOLUTION_OPTIONS]
+                    )
+                    self._resolution_combo.model.add_item_changed_fn(self._on_resolution_changed)
+
+                # --- Overwrite existing output ---
+                with ui.HStack(height=22):
+                    ui.Label("Overwrite existing:", width=120)
+                    self._overwrite_model = ui.SimpleBoolModel(False)
+                    ui.CheckBox(model=self._overwrite_model)
+
+                # --- Stone Detection controls ---
+                self._detection_stack = ui.VStack(spacing=5, visible=(default_mode_idx == 0))
+                with self._detection_stack:
+                    with ui.HStack(height=22):
+                        ui.Label("Number of Images:", width=120)
+                        self._image_count_model = ui.SimpleIntModel(100)
+                        ui.IntDrag(model=self._image_count_model, min=1, max=10000, step=1)
+
+                # --- Release Tracking controls ---
+                self._release_stack = ui.VStack(spacing=5, visible=(default_mode_idx == 1))
+                with self._release_stack:
+                    with ui.HStack(height=22):
+                        ui.Label("Sequences:", width=120)
+                        self._sequence_count_model = ui.SimpleIntModel(5)
+                        ui.IntDrag(model=self._sequence_count_model, min=1, max=10000, step=1)
+                    with ui.HStack(height=22):
+                        ui.Label("Frames/Sequence:", width=120)
+                        self._frames_per_seq_model = ui.SimpleIntModel(90)
+                        ui.IntDrag(model=self._frames_per_seq_model, min=10, max=300, step=1)
+                    with ui.HStack(height=22):
+                        ui.Label("Camera:", width=120)
+                        self._camera_preset_combo = ui.ComboBox(0, *CAMERA_PRESETS)
+
+                # --- Action buttons ---
                 ui.Button("Start Generation", clicked_fn=self._on_start_clicked)
                 ui.Button("Stop Generation", clicked_fn=self._on_stop_clicked)
                 ui.Spacer(height=5)
+                ui.Button(
+                    "Generate Stones from Stone 1's",
+                    clicked_fn=self._on_duplicate_stones_clicked,
+                )
                 ui.Button("Reload Extension", clicked_fn=self._on_reload_clicked)
+
+    def _on_mode_changed(self, model, item):
+        idx = model.get_item_value_model().get_value_as_int()
+        is_detection = (idx == 0)
+        self._detection_stack.visible = is_detection
+        self._release_stack.visible = not is_detection
+        mode_name = "Stone Detection" if is_detection else "Release Tracking"
+        print(f"Mode set to: {mode_name}")
+
+    def _on_resolution_changed(self, model, item):
+        idx = model.get_item_value_model().get_value_as_int()
+        self._render_width = RESOLUTION_OPTIONS[idx][1]
+        self._render_height = RESOLUTION_OPTIONS[idx][2]
+        print(f"Resolution set to {RESOLUTION_OPTIONS[idx][0]}")
 
     def _on_stop_clicked(self):
         self._is_running = False
         carb.log_info("Stopping Synthetic Stone Generation...")
         print("Stopping Synthetic Stone Generation...")
+
+    def _on_duplicate_stones_clicked(self):
+        """Duplicate stone_r1 and stone_y1 seven times each to rebuild
+        stone_{r,y}2..8 under /World/Stones."""
+        print("Generating stones from stone 1's...")
+        duplicate_stones()
 
     def _on_reload_clicked(self):
         """Hot-reload this extension by disabling and re-enabling it."""
@@ -97,35 +218,77 @@ class stoneUpdateExtension(omni.ext.IExt):
         asyncio.ensure_future(_reload())
 
     def _on_start_clicked(self):
-        carb.log_info("synthetic stones started")
-        print("synthetic stones started")
-
         if not omni.usd.get_context().get_stage():
             carb.log_warn("No USD stage found. Please open a stage first.")
             return
 
+        self._is_running = True
+
+        mode_idx = self._mode_combo.model.get_item_value_model().get_value_as_int()
+        if mode_idx == 1:
+            # Release Tracking mode
+            carb.log_info("Release Tracking started")
+            print("Release Tracking started")
+            asyncio.ensure_future(self._generate_release_tracking_async())
+        else:
+            # Stone Detection mode (existing behavior)
+            carb.log_info("synthetic stones started")
+            print("synthetic stones started")
+            self._start_detection_mode()
+
+    def _start_detection_mode(self):
+        """Set up output dirs and launch detection generation."""
         # Calculate absolute output path
         self._output_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_output_stones"))
         self._images_dir = os.path.join(self._output_dir, "images")
         self._labels_dir = os.path.join(self._output_dir, "labels")
+        self._staging_dir = os.path.join(self._output_dir, "_staging")
         print(f"Output Directory: {self._output_dir}")
         carb.log_info(f"Output Directory: {self._output_dir}")
 
         # Ensure subdirectories exist
         os.makedirs(self._images_dir, exist_ok=True)
         os.makedirs(self._labels_dir, exist_ok=True)
+        os.makedirs(self._staging_dir, exist_ok=True)
 
-        # Clear previous output data
-        for d in [self._images_dir, self._labels_dir]:
-            if os.path.exists(d):
-                for f in glob.glob(os.path.join(d, "*")):
-                    os.remove(f)
-        carb.log_info(f"Cleared previous output from {self._output_dir}")
+        if self._overwrite_model.get_value_as_bool():
+            # Clear previous output data
+            for d in [self._images_dir, self._labels_dir]:
+                if os.path.exists(d):
+                    for f in glob.glob(os.path.join(d, "*")):
+                        os.remove(f)
+            carb.log_info(f"Cleared previous output from {self._output_dir}")
+            self._resume_counter = 0
+        else:
+            # Resume: count existing labeled images
+            existing_labels = glob.glob(os.path.join(self._labels_dir, "rgb_*.txt"))
+            self._resume_counter = len(existing_labels)
+            print(f"Resuming from ID {self._resume_counter} ({self._resume_counter} existing labeled images)")
+
+        # Always clear staging dir for fresh writer output
+        for f in glob.glob(os.path.join(self._staging_dir, "*")):
+            os.remove(f)
 
         self._frame_counter = 0
-        self._is_running = True
-
         asyncio.ensure_future(self._generate_async())
+
+    async def _generate_release_tracking_async(self):
+        """Launch the release tracking generator."""
+        num_sequences = self._sequence_count_model.get_value_as_int()
+        frames_per_seq = self._frames_per_seq_model.get_value_as_int()
+        cam_idx = self._camera_preset_combo.model.get_item_value_model().get_value_as_int()
+        camera_preset = CAMERA_PRESETS[cam_idx]
+
+        generator = ReleaseTrackingGenerator(
+            ext=self,
+            num_sequences=num_sequences,
+            frames_per_seq=frames_per_seq,
+            camera_preset=camera_preset,
+            render_width=self._render_width,
+            render_height=self._render_height,
+            overwrite=self._overwrite_model.get_value_as_bool(),
+        )
+        await generator.generate()
 
     def on_shutdown(self):
         """This is called every time the extension is deactivated."""
@@ -138,19 +301,25 @@ class stoneUpdateExtension(omni.ext.IExt):
         # 1. Setup Graph (Camera, Writer)
         self._setup_graph()
 
+        # Number of RTX subframes per step.  The viewport looks sharp because
+        # it accumulates many frames of TAA history.  Replicator render
+        # products start fresh each step, so we need multiple subframes for
+        # TAA / denoiser convergence.  Higher = sharper but slower.
+        rt_subframes = 8
+
         # 2. Warm-up: prime the render pipeline AND run one full
         #    randomize-then-render cycle so the camera/scene are fully
         #    initialised.  Images produced here are discarded (no labels).
-        await rep.orchestrator.step_async()
+        await rep.orchestrator.step_async(rt_subframes=rt_subframes)
         await omni.kit.app.get_app().next_update_async()
 
         self._randomize_stones_per_frame()
         await omni.kit.app.get_app().next_update_async()
-        await rep.orchestrator.step_async()
+        await rep.orchestrator.step_async(rt_subframes=rt_subframes)
 
         # Detect how many images the warm-up produced so we can
         # start our label numbering at the same offset.
-        warmup_images = glob.glob(os.path.join(self._images_dir, "rgb_*.png"))
+        warmup_images = glob.glob(os.path.join(self._staging_dir, "rgb_*.png"))
         label_start = len(warmup_images)
         carb.log_info(f"Warm-up produced {label_start} image(s)")
 
@@ -165,7 +334,7 @@ class stoneUpdateExtension(omni.ext.IExt):
         carb.log_info(f"Generating {num_images} images...")
         print(f"Generating {num_images} images...")
 
-        known_images = set(os.path.basename(f) for f in glob.glob(os.path.join(self._images_dir, "rgb_*.png")))
+        known_images = set(os.path.basename(f) for f in glob.glob(os.path.join(self._staging_dir, "rgb_*.png")))
         pending_label = None  # labels from previous iteration, awaiting image flush
 
         for i in range(num_images):
@@ -181,35 +350,43 @@ class stoneUpdateExtension(omni.ext.IExt):
                 self._get_camera_params(),
             )
 
-            await rep.orchestrator.step_async()
+            await rep.orchestrator.step_async(rt_subframes=rt_subframes)
 
             # Detect new image(s) written by this step
-            current_images = set(os.path.basename(f) for f in glob.glob(os.path.join(self._images_dir, "rgb_*.png")))
+            current_images = set(os.path.basename(f) for f in glob.glob(os.path.join(self._staging_dir, "rgb_*.png")))
             new_images = sorted(current_images - known_images)
             known_images = current_images
 
             # step_async() just flushed the PREVIOUS scene's render.
-            # Write the previous scene's labels to match that image.
+            # Move the image from staging with a sequential name and write labels.
             if new_images and pending_label is not None:
-                base = os.path.splitext(new_images[0])[0]
+                src_path = os.path.join(self._staging_dir, new_images[0])
+                new_name = f"rgb_{self._resume_counter:04d}"
+                dst_path = os.path.join(self._images_dir, f"{new_name}.png")
+                os.replace(src_path, dst_path)
                 objects, cam = pending_label
-                label_path = os.path.join(self._labels_dir, f"{base}.txt")
+                label_path = os.path.join(self._labels_dir, f"{new_name}.txt")
                 self._write_yolo_labels_to_path(label_path, objects, cam)
-                carb.log_info(f"Generated {new_images[0]} with label {base}.txt")
+                self._resume_counter += 1
+                carb.log_info(f"Generated {new_name}.png with label {new_name}.txt")
 
             pending_label = current_label
 
         # Final step to flush the last scene's render
         if pending_label is not None and self._is_running:
-            await rep.orchestrator.step_async()
-            current_images = set(os.path.basename(f) for f in glob.glob(os.path.join(self._images_dir, "rgb_*.png")))
+            await rep.orchestrator.step_async(rt_subframes=rt_subframes)
+            current_images = set(os.path.basename(f) for f in glob.glob(os.path.join(self._staging_dir, "rgb_*.png")))
             new_images = sorted(current_images - known_images)
             if new_images:
-                base = os.path.splitext(new_images[0])[0]
+                src_path = os.path.join(self._staging_dir, new_images[0])
+                new_name = f"rgb_{self._resume_counter:04d}"
+                dst_path = os.path.join(self._images_dir, f"{new_name}.png")
+                os.replace(src_path, dst_path)
                 objects, cam = pending_label
-                label_path = os.path.join(self._labels_dir, f"{base}.txt")
+                label_path = os.path.join(self._labels_dir, f"{new_name}.txt")
                 self._write_yolo_labels_to_path(label_path, objects, cam)
-                carb.log_info(f"Generated {new_images[0]} with label {base}.txt")
+                self._resume_counter += 1
+                carb.log_info(f"Generated {new_name}.png with label {new_name}.txt")
 
         # Remove all images that have no matching label file
         labeled_bases = set()
@@ -223,7 +400,15 @@ class stoneUpdateExtension(omni.ext.IExt):
                 except OSError:
                     pass
 
+        # Clean up staging directory
+        for f in glob.glob(os.path.join(self._staging_dir, "*")):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
         carb.log_info("Generation Finished.")
+        self._ensure_render_settings()
 
     def _setup_graph(self):
         # Reset any existing Replicator graph by deleting the Prim
@@ -240,7 +425,7 @@ class stoneUpdateExtension(omni.ext.IExt):
 
         with rep.new_layer():
             camera = rep.create.camera(
-                position=(USD_ORIGIN_X, USD_ORIGIN_Y, USD_ORIGIN_Z + 600),
+                position=(USD_ORIGIN_X, USD_ORIGIN_Y, USD_ORIGIN_Z + 800),
                 look_at=(USD_ORIGIN_X, USD_ORIGIN_Y, USD_ORIGIN_Z),
                 name="StoneCamera"
             )
@@ -273,10 +458,10 @@ class stoneUpdateExtension(omni.ext.IExt):
         carb.log_info("Created KeyLight at /World/KeyLight")
 
         # 3. Writer (RGB only — labels are computed via manual projection)
-        render_product = rep.create.render_product(camera, (RENDER_WIDTH, RENDER_HEIGHT))
+        render_product = rep.create.render_product(camera, (self._render_width, self._render_height))
         writer = rep.WriterRegistry.get("BasicWriter")
         writer.initialize(
-            output_dir=self._images_dir,
+            output_dir=self._staging_dir,
             rgb=True
         )
         writer.attach([render_product])
@@ -317,16 +502,20 @@ class stoneUpdateExtension(omni.ext.IExt):
 
         # RTX real-time render settings for quality
         settings = carb.settings.get_settings()
-        settings.set_int("/rtx/post/dlss/execMode", 2)  # Quality Mode
-        settings.set_float("/rtx/post/resample/fractionalResolution", 1.0)
+        settings.set_int("/rtx/post/dlss/execMode", 0)  # Disable DLSS (causes blurriness/pixelation)
+        settings.set_float("/rtx/post/resample/fractionalResolution", 1.0)  # Render at full res
         settings.set_int("/rtx/post/aa/op", 2)  # TAA Enabled
         settings.set_int("/rtx/materialDb/anisotropy", 16)  # Sharp textures at angles
         settings.set_int("/rtx/raytracing/subsurface/maxSamplePerFrame", 3)
+
+        # Texture quality — sharper mip selection without disabling streaming
+        settings.set_float("/rtx/materialDb/mipBias", -0.5)  # Slight bias toward sharper mips
 
         # Subdivision & Tessellation — ensure Catmull-Clark subdivision
         # actually runs in the RTX render product (not just the viewport).
         # The viewport's smooth appearance comes from the Storm renderer
         # honouring refinementLevel, but RTX needs these explicit settings.
+        # Keep levels conservative to avoid GPU OOM on dense meshes.
         settings.set_bool("/rtx/hydra/subdivision/enabled", True)
         settings.set_int("/rtx/hydra/subdivision/refinementLevel", 1)
         settings.set_bool("/rtx/hydra/Tessellation/enabled", True)
@@ -744,10 +933,10 @@ class stoneUpdateExtension(omni.ext.IExt):
 
         if camera_xform_prim:
             # Camera stays at its fixed overhead position
-            cam_pos = Gf.Vec3d(USD_ORIGIN_X, USD_ORIGIN_Y, USD_ORIGIN_Z + 600)
+            cam_pos = Gf.Vec3d(USD_ORIGIN_X, USD_ORIGIN_Y, USD_ORIGIN_Z + 800)
 
             # Pan: vary look-at target primarily along the sheet (X axis)
-            target_x = random.uniform(USD_ORIGIN_X - 500, USD_ORIGIN_X + 182)
+            target_x = random.uniform(USD_ORIGIN_X - 250, USD_ORIGIN_X + 91)
             target_y = random.uniform(USD_ORIGIN_Y - 30, USD_ORIGIN_Y + 30)
             target_z = USD_ORIGIN_Z
             target_pos = Gf.Vec3d(target_x, target_y, target_z)
@@ -828,15 +1017,15 @@ class stoneUpdateExtension(omni.ext.IExt):
         # h_aperture, and vertical FOV is derived from the render aspect
         # ratio — NOT from the camera's v_aperture.  For a square render
         # (640x640) the effective vertical aperture equals h_aperture.
-        effective_v_aperture = h_aperture * (float(RENDER_HEIGHT) / float(RENDER_WIDTH))
+        effective_v_aperture = h_aperture * (float(self._render_height) / float(self._render_width))
 
         # Pinhole projection: NDC in [-1, 1]
         ndc_x = (right * 2.0 * focal_length) / (depth * h_aperture)
         ndc_y = (up * 2.0 * focal_length) / (depth * effective_v_aperture)
 
         # Convert to pixel coordinates (Y flipped for image space)
-        px = (ndc_x + 1.0) * 0.5 * RENDER_WIDTH
-        py = (1.0 - ndc_y) * 0.5 * RENDER_HEIGHT
+        px = (ndc_x + 1.0) * 0.5 * self._render_width
+        py = (1.0 - ndc_y) * 0.5 * self._render_height
         return px, py
 
     def _get_camera_params(self):
@@ -888,22 +1077,22 @@ class stoneUpdateExtension(omni.ext.IExt):
         # Screen-space AABB from projected corners
         x_min = max(0.0, min(screen_xs))
         y_min = max(0.0, min(screen_ys))
-        x_max = min(float(RENDER_WIDTH), max(screen_xs))
-        y_max = min(float(RENDER_HEIGHT), max(screen_ys))
+        x_max = min(float(self._render_width), max(screen_xs))
+        y_max = min(float(self._render_height), max(screen_ys))
 
         if x_max <= x_min or y_max <= y_min:
             return None
 
         # YOLO normalized format
-        w_n = (x_max - x_min) / RENDER_WIDTH
-        h_n = (y_max - y_min) / RENDER_HEIGHT
+        w_n = (x_max - x_min) / self._render_width
+        h_n = (y_max - y_min) / self._render_height
 
         # Skip tiny boxes (likely not meaningfully visible)
         if w_n < 0.005 or h_n < 0.005:
             return None
 
-        cx_n = ((x_min + x_max) / 2.0) / RENDER_WIDTH
-        cy_n = ((y_min + y_max) / 2.0) / RENDER_HEIGHT
+        cx_n = ((x_min + x_max) / 2.0) / self._render_width
+        cy_n = ((y_min + y_max) / 2.0) / self._render_height
 
         return f"{class_id} {cx_n:.6f} {cy_n:.6f} {w_n:.6f} {h_n:.6f}"
 

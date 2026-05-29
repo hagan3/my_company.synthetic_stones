@@ -1,5 +1,6 @@
 # Synthetic data output
 _output_stones/
+_output_release_tracking/
 
 # Python
 __pycache__/
